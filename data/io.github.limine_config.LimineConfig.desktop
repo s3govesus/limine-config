@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Limine Configuration
+GenericName=Boot Menu Settings
+Comment=Edit the Limine bootloader's menu, default entry and timeout
+Exec=limine-config
+Icon=drive-harddisk-system-symbolic
+Terminal=false
+Categories=GTK;GNOME;Settings;HardwareSettings;
+Keywords=boot;bootloader;limine;kernel;dual boot;grub;recovery;
+StartupNotify=true
