@@ -71,11 +71,46 @@ impl Kind {
     }
 }
 
+fn is_key(key: &str, names: &[&str]) -> bool {
+    names.iter().any(|n| key.eq_ignore_ascii_case(n))
+}
+
+// Options and their aliases, from Limine's CONFIG.md.
+const CMDLINE_KEYS: &[&str] = &["cmdline", "kernel_cmdline"];
+const PATH_KEYS: &[&str] = &["path", "image_path", "kernel_path"];
+
+fn get_any<'a>(e: &'a Entry, names: &[&str]) -> Option<&'a str> {
+    e.options().map(|(_, o)| o).find(|o| is_key(&o.key, names)).map(|o| o.value.trim())
+}
+
+/// Whether an entry chainloads a unified kernel image (kernel, initramfs and
+/// command line in one .efi file): it lives in EFI/Linux, where the Boot
+/// Loader Specification puts them, or is given a `root=` argument.
+pub fn is_uki(e: &Entry) -> bool {
+    let chainloads = e.get("protocol").is_some_and(|p| is_key(p.trim(), &["efi", "uefi", "efi_chainload"]));
+    let in_linux_dir = get_any(e, PATH_KEYS).is_some_and(|p| {
+        let p = p.to_lowercase();
+        p.contains(":/efi/linux/") && p.ends_with(".efi")
+    });
+    let has_root = get_any(e, CMDLINE_KEYS).is_some_and(|c| c.split_whitespace().any(|a| a.starts_with("root=")));
+    chainloads && (in_linux_dir || has_root)
+}
+
 /// Indices of entries that boot a Linux kernel.
 pub fn linux_entries(cfg: &LimineConfig) -> Vec<usize> {
     (0..cfg.entries.len())
-        .filter(|&i| cfg.entries[i].get("protocol").is_some_and(|p| p.eq_ignore_ascii_case("linux")))
+        .filter(|&i| {
+            let e = &cfg.entries[i];
+            e.get("protocol").is_some_and(|p| p.trim().eq_ignore_ascii_case("linux")) || is_uki(e)
+        })
         .collect()
+}
+
+/// Whether the firmware booted with Secure Boot on.
+pub fn secure_boot_enabled() -> bool {
+    // 4 bytes of attributes, then the value.
+    std::fs::read("/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c")
+        .is_ok_and(|d| d.get(4) == Some(&1))
 }
 
 /// The kernel command line for a recovery boot: drop quiet/splash (you
@@ -105,6 +140,12 @@ pub fn fallback_module(module: &str) -> Option<String> {
     (name.starts_with("initramfs-") && !stem.ends_with("-fallback")).then(|| format!("{stem}-fallback.img"))
 }
 
+/// The same for a unified kernel image: `arch-linux-fallback.efi`.
+fn fallback_uki(path: &str) -> Option<String> {
+    let stem = path.strip_suffix(".efi")?;
+    (!stem.ends_with("-fallback")).then(|| format!("{stem}-fallback.efi"))
+}
+
 /// Where a `boot():/…` path lives on this machine, given the boot
 /// partition's mountpoint. Other path kinds aren't resolved.
 pub fn resolve_boot_path(boot_root: &Path, limine_path: &str) -> Option<PathBuf> {
@@ -114,35 +155,68 @@ pub fn resolve_boot_path(boot_root: &Path, limine_path: &str) -> Option<PathBuf>
 
 /// The mountpoint of the filesystem that holds the config (Limine's boot()).
 pub fn boot_root(config_path: &Path) -> Option<PathBuf> {
-    let out = Command::new("findmnt").args(["-no", "TARGET", "-T"]).arg(config_path).output().ok()?;
+    // findmnt fails on paths inside a root-only directory, so start from the
+    // nearest parent we can see.
+    let visible = config_path.ancestors().find(|p| std::fs::metadata(p).is_ok())?;
+    let out = Command::new("findmnt").args(["-no", "TARGET", "-T"]).arg(visible).output().ok()?;
     let target = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (out.status.success() && !target.is_empty()).then(|| PathBuf::from(target))
 }
 
-/// Why a recovery entry can't be made from this base entry, if it can't.
-pub fn unavailable_reason(base: &Entry, kind: Kind, boot_root: Option<&Path>) -> Option<String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Availability {
+    Available,
+    /// Can be added, but the file it needs couldn't be checked.
+    Unverified(String),
+    Unavailable(String),
+}
+
+/// Whether a recovery entry can be made from this base entry.
+pub fn availability(base: &Entry, kind: Kind, boot_root: Option<&Path>, secure_boot: bool) -> Availability {
+    use Availability::*;
+    let uki = is_uki(base);
     if kind != Kind::Fallback {
-        return None;
+        if uki && get_any(base, CMDLINE_KEYS).is_none_or(str::is_empty) {
+            // Ours would replace the built-in one, losing root= and the rest.
+            return Unavailable("This entry uses the command line built into its image. Add a cmdline to it first".into());
+        }
+        if uki && secure_boot {
+            return Unavailable("With Secure Boot on, unified kernel images ignore changes to the command line".into());
+        }
+        return Available;
     }
-    let initramfs = base.options().map(|(_, o)| o).find(|o| {
-        o.key.eq_ignore_ascii_case("module_path") && fallback_module(&o.value).is_some()
-    });
-    let Some(initramfs) = initramfs else {
-        return Some("This entry has no mkinitcpio initramfs".into());
+    let fallback = if uki {
+        get_any(base, PATH_KEYS).and_then(fallback_uki)
+    } else {
+        base.options()
+            .map(|(_, o)| o)
+            .filter(|o| o.key.eq_ignore_ascii_case("module_path"))
+            .find_map(|o| fallback_module(&o.value))
     };
-    let fallback = fallback_module(&initramfs.value).expect("checked above");
-    let on_disk = boot_root.and_then(|root| resolve_boot_path(root, &fallback));
-    match on_disk {
-        Some(p) if p.is_file() => None,
-        Some(p) => {
-            let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            let preset = name.trim_start_matches("initramfs-").trim_end_matches("-fallback.img").to_string();
-            Some(format!(
+    let Some(fallback) = fallback else {
+        return Unavailable("This entry has no mkinitcpio initramfs".into());
+    };
+    let Some(file) = boot_root.and_then(|root| resolve_boot_path(root, &fallback)) else {
+        return Available; // can't check (not a boot() path): trust it
+    };
+    let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    match std::fs::metadata(&file) {
+        Ok(m) if m.is_file() => Available,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            Unverified(format!("Only works if {name} exists, which can't be checked without root access"))
+        }
+        _ => {
+            let preset = name
+                .trim_start_matches("initramfs-")
+                .trim_start_matches("arch-")
+                .trim_end_matches(".img")
+                .trim_end_matches(".efi")
+                .trim_end_matches("-fallback");
+            Unavailable(format!(
                 "{name} doesn't exist. Add 'fallback' to PRESETS in /etc/mkinitcpio.d/{preset}.preset, \
                  then run sudo mkinitcpio -p {preset}"
             ))
         }
-        None => None, // can't check (not a boot() path): trust it
     }
 }
 
@@ -151,12 +225,15 @@ pub fn unavailable_reason(base: &Entry, kind: Kind, boot_root: Option<&Path>) ->
 pub fn recovery_entry(base: &Entry, kind: Kind, depth: usize) -> Entry {
     let mut body = Vec::new();
     let mut saw_cmdline = false;
+    let uki = is_uki(base);
     for (_, opt) in base.options() {
-        let value = if opt.key.eq_ignore_ascii_case("cmdline") {
+        let value = if is_key(&opt.key, CMDLINE_KEYS) {
             saw_cmdline = true;
             recovery_cmdline(&opt.value, kind)
         } else if kind == Kind::Fallback && opt.key.eq_ignore_ascii_case("module_path") {
             fallback_module(&opt.value).unwrap_or_else(|| opt.value.clone())
+        } else if kind == Kind::Fallback && uki && is_key(&opt.key, PATH_KEYS) {
+            fallback_uki(opt.value.trim()).unwrap_or_else(|| opt.value.clone())
         } else if opt.key.eq_ignore_ascii_case("comment") {
             continue;
         } else {
@@ -302,11 +379,84 @@ default_entry: 2
         let cfg = LimineConfig::parse(CONF);
         let dir = std::env::temp_dir().join(format!("limine-recovery-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let reason = unavailable_reason(&cfg.entries[0], Kind::Fallback, Some(&dir)).unwrap();
+        let check = |kind| availability(&cfg.entries[0], kind, Some(&dir), false);
+        let Availability::Unavailable(reason) = check(Kind::Fallback) else { panic!("should be unavailable") };
         assert!(reason.contains("/etc/mkinitcpio.d/linux-zen.preset"), "{reason}");
         std::fs::write(dir.join("initramfs-linux-zen-fallback.img"), "").unwrap();
-        assert_eq!(unavailable_reason(&cfg.entries[0], Kind::Fallback, Some(&dir)), None);
-        assert_eq!(unavailable_reason(&cfg.entries[0], Kind::Rescue, Some(&dir)), None);
+        assert_eq!(check(Kind::Fallback), Availability::Available);
+        assert_eq!(check(Kind::Rescue), Availability::Available);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    const UKI: &str = "\
+/Arch Linux (linux-zen)
+    protocol: efi
+    path: boot():/EFI/Linux/arch-linux-zen.efi
+    cmdline: cryptdevice=PARTUUID=07f3:root root=/dev/mapper/root rw quiet
+
+/Built-in command line
+    protocol: efi
+    path: boot():/EFI/Linux/arch-linux.efi
+
+/Windows
+    protocol: efi
+    path: boot():/EFI/Microsoft/Boot/bootmgfw.efi
+";
+
+    #[test]
+    fn finds_unified_kernel_images() {
+        assert_eq!(linux_entries(&LimineConfig::parse(UKI)), [0, 1]);
+        assert_eq!(linux_entries(&LimineConfig::parse(CONF)), [0]);
+    }
+
+    #[test]
+    fn uki_entries() {
+        let cfg = LimineConfig::parse(UKI);
+        let rescue = recovery_entry(&cfg.entries[0], Kind::Rescue, 2);
+        assert_eq!(rescue.get("protocol"), Some("efi"));
+        assert_eq!(rescue.get("path"), Some("boot():/EFI/Linux/arch-linux-zen.efi"));
+        assert_eq!(
+            rescue.get("cmdline"),
+            Some("cryptdevice=PARTUUID=07f3:root root=/dev/mapper/root rw systemd.unit=rescue.target")
+        );
+        let fallback = recovery_entry(&cfg.entries[0], Kind::Fallback, 2);
+        assert_eq!(fallback.get("path"), Some("boot():/EFI/Linux/arch-linux-zen-fallback.efi"));
+    }
+
+    #[test]
+    fn unreadable_boot_is_unverified() {
+        use std::os::unix::fs::PermissionsExt;
+        let cfg = LimineConfig::parse(UKI);
+        let dir = std::env::temp_dir().join(format!("limine-hidden-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root can look inside anyway, so there's nothing to check then.
+        if std::fs::read_dir(&dir).is_err() {
+            assert!(boot_root(&dir.join("EFI/BOOT/limine.conf")).is_some());
+            let a = availability(&cfg.entries[0], Kind::Fallback, Some(&dir), false);
+            assert!(matches!(a, Availability::Unverified(_)), "{a:?}");
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn uki_availability() {
+        let cfg = LimineConfig::parse(UKI);
+        let dir = std::env::temp_dir().join(format!("limine-uki-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("EFI/Linux")).unwrap();
+        let check = |i: usize, kind, sb| availability(&cfg.entries[i], kind, Some(&dir), sb);
+        let blocked = |a| matches!(a, Availability::Unavailable(_));
+
+        assert_eq!(check(0, Kind::Rescue, false), Availability::Available);
+        assert!(blocked(check(0, Kind::Rescue, true)));
+        // Adding a cmdline would replace the built-in one.
+        assert!(blocked(check(1, Kind::Rescue, false)));
+
+        let Availability::Unavailable(reason) = check(0, Kind::Fallback, false) else { panic!("should be unavailable") };
+        assert!(reason.contains("/etc/mkinitcpio.d/linux-zen.preset"), "{reason}");
+        std::fs::write(dir.join("EFI/Linux/arch-linux-zen-fallback.efi"), "").unwrap();
+        assert_eq!(check(0, Kind::Fallback, true), Availability::Available);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

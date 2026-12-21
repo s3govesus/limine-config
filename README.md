@@ -7,7 +7,7 @@ A native GTK4 / libadwaita GUI, written in Rust, for editing the [Limine](https:
 - Finds `limine.conf` in the usual places (`/boot/limine/`, `/boot/`, `/boot/EFI/…`, `/efi/…`), or takes a path argument
 - Edit the menu timeout and default entry
 - Rename, edit and remove boot entries; drag to reorder them
-- **Recovery entries** (+ menu): copies an existing Linux entry into a collapsible "Recovery" submenu, with:
+- **Recovery entries** (+ menu): copies an existing Linux entry (including unified kernel images) into a collapsible "Recovery" submenu, with:
   - Rescue mode (`systemd.unit=rescue.target`), emergency shell (`systemd.unit=emergency.target`), and a root shell without systemd (`init=/bin/sh`). `quiet`/`splash` are dropped so you can see what's happening
   - Fallback initramfs (mkinitcpio's `-fallback` image), if it's been built
   - Memtest86+, if `memtest86+-efi` is installed
@@ -19,6 +19,7 @@ A native GTK4 / libadwaita GUI, written in Rust, for editing the [Limine](https:
   - Leaves out what's already in the menu, and Limine's own binaries
   - Adds entries that chainload the OS's EFI bootloader with `guid(PARTUUID):/…` paths. Limine 9+ reads only FAT/ISO9660, so kernels on ext4/btrfs can't be loaded directly; boot those distros through their own EFI loader
 - Saves losslessly: lines you didn't touch, including comments, macros and spacing, are written back byte-for-byte
+- Asks for your password (through `pkexec`) to read the config when `/boot` is only accessible to root
 - Saves through `pkexec` when the file is root-owned, and keeps the previous version as `limine.conf.limine-config.bak`
 
 ## Requirements

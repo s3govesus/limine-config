@@ -40,6 +40,7 @@ fn main() -> glib::ExitCode {
             glib::idle_add_local_once(move || app.quit());
         } else {
             win.window.present();
+            win.unlock_if_needed();
         }
     });
     // The config path is handled above; don't let GApplication see it.

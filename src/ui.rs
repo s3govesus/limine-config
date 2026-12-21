@@ -1,21 +1,25 @@
 //! GTK4 / libadwaita user interface.
 
 use std::cell::{Cell, RefCell};
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 
-use crate::config::{Entry, LimineConfig};
+use crate::config::{self, Entry, LimineConfig};
 use crate::detect::{self, Candidate, Protocol};
-use crate::recovery::{self, Kind};
+use crate::recovery::{self, Availability, Kind};
 use crate::writer;
 
 /// Everything the main window needs; shared by the signal handlers.
 pub struct Window {
     pub window: adw::ApplicationWindow,
-    path: Option<PathBuf>,
+    path: RefCell<Option<PathBuf>>,
+    /// Where to look for the config as root, if we can't read it ourselves.
+    locked: RefCell<Vec<PathBuf>>,
+    unlocking: Cell<bool>,
     config: RefCell<Option<LimineConfig>>,
     dirty: Cell<bool>,
     toasts: adw::ToastOverlay,
@@ -74,7 +78,9 @@ impl Window {
 
         let this = Rc::new(Window {
             window,
-            path,
+            path: RefCell::new(path),
+            locked: RefCell::new(vec![]),
+            unlocking: Cell::new(false),
             config: RefCell::new(None),
             dirty: Cell::new(false),
             toasts,
@@ -87,7 +93,10 @@ impl Window {
         let w = this.clone();
         save_button.connect_clicked(move |_| w.save());
         let w = this.clone();
-        reload_button.connect_clicked(move |_| w.load());
+        reload_button.connect_clicked(move |_| {
+            w.load();
+            w.unlock_if_needed();
+        });
         let find = gio::SimpleAction::new("find-os", None);
         let w = this.clone();
         find.connect_activate(move |_, _| discover_dialog(&w));
@@ -106,7 +115,7 @@ impl Window {
     fn set_dirty(&self, dirty: bool) {
         self.dirty.set(dirty);
         self.save_button.set_sensitive(dirty);
-        let subtitle = match &self.path {
+        let subtitle = match &*self.path.borrow() {
             Some(p) => format!("{}{}", p.display(), if dirty { " •" } else { "" }),
             None => String::new(),
         };
@@ -121,23 +130,79 @@ impl Window {
     }
 
     fn load(self: &Rc<Self>) {
-        let Some(path) = &self.path else {
-            self.show_status(
-                "dialog-warning-symbolic",
-                "No limine.conf found",
-                "Pass the path on the command line: limine-config /path/to/limine.conf",
-            );
+        self.locked.borrow_mut().clear();
+        let path = self.path.borrow().clone();
+        let Some(path) = path else {
+            match config::hidden_candidates() {
+                hidden if hidden.is_empty() => self.show_not_found(),
+                hidden => self.show_locked(hidden, "Your password is needed to look for limine.conf."),
+            }
             return;
         };
-        match LimineConfig::load(path) {
-            Ok(cfg) => {
-                *self.config.borrow_mut() = Some(cfg);
-                self.add_menu.set_sensitive(true);
-                self.page_holder.set_child(Some(&self.build_page()));
-                self.set_dirty(false);
+        match LimineConfig::load(&path) {
+            Ok(cfg) => self.show_config(cfg),
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                let why = format!("Your password is needed to read {}.", path.display());
+                self.show_locked(vec![path], &why);
             }
             Err(e) => self.show_status("dialog-error-symbolic", "Could not read config", &e.to_string()),
         }
+    }
+
+    fn show_config(self: &Rc<Self>, cfg: LimineConfig) {
+        *self.config.borrow_mut() = Some(cfg);
+        self.add_menu.set_sensitive(true);
+        self.page_holder.set_child(Some(&self.build_page()));
+        self.set_dirty(false);
+    }
+
+    fn show_not_found(&self) {
+        self.show_status(
+            "dialog-warning-symbolic",
+            "No limine.conf found",
+            "Pass the path on the command line: limine-config /path/to/limine.conf",
+        );
+    }
+
+    /// Say that only root can read the config, with a button to try that.
+    fn show_locked(self: &Rc<Self>, paths: Vec<PathBuf>, description: &str) {
+        *self.locked.borrow_mut() = paths;
+        self.show_status("dialog-password-symbolic", "Administrator Access Needed", description);
+        let button = gtk::Button::builder().label("Unlock…").halign(gtk::Align::Center).build();
+        button.add_css_class("pill");
+        button.add_css_class("suggested-action");
+        let w = self.clone();
+        button.connect_clicked(move |_| w.unlock_if_needed());
+        if let Some(page) = self.page_holder.child().and_downcast::<adw::StatusPage>() {
+            page.set_child(Some(&button));
+        }
+    }
+
+    /// If the config is only readable by root, ask for a password and read it.
+    pub fn unlock_if_needed(self: &Rc<Self>) {
+        let paths = self.locked.borrow().clone();
+        if paths.is_empty() || self.unlocking.replace(true) {
+            return;
+        }
+        let w = self.clone();
+        glib::spawn_future_local(async move {
+            // pkexec blocks until the password prompt is answered.
+            let result = gio::spawn_blocking(move || writer::read_as_root(&paths)).await;
+            w.unlocking.set(false);
+            match result.unwrap_or_else(|_| Err("Reading the config failed unexpectedly.".into())) {
+                Ok(Some((path, text))) => {
+                    w.locked.borrow_mut().clear();
+                    *w.path.borrow_mut() = Some(path);
+                    w.show_config(LimineConfig::parse(&text));
+                }
+                Ok(None) => {
+                    w.locked.borrow_mut().clear();
+                    w.show_not_found();
+                }
+                // Keep the Unlock button so it can be tried again.
+                Err(e) => toast(&w.toasts, &format!("Could not read config: {e}"), 6),
+            }
+        });
     }
 
     /// Redraw after a structural change (entries added or removed).
@@ -147,7 +212,7 @@ impl Window {
     }
 
     fn save(&self) {
-        let (Some(path), Some(cfg)) = (&self.path, &*self.config.borrow()) else { return };
+        let (Some(path), Some(cfg)) = (&*self.path.borrow(), &*self.config.borrow()) else { return };
         match writer::save(path, &cfg.render()) {
             Ok(backup) => {
                 self.set_dirty(false);
@@ -456,7 +521,7 @@ fn discover_dialog(win: &Rc<Window>) {
             stack.set_visible_child_name("busy");
 
             let cfg = win.config.borrow().clone().expect("config loaded");
-            let path = win.path.clone();
+            let path = win.path.borrow().clone();
             let mount = mount_row.is_active();
             let (tx, rx) = async_channel::unbounded::<Msg>();
             std::thread::spawn(move || {
@@ -592,7 +657,7 @@ fn check_row(title: &str, subtitle: &str) -> (adw::ActionRow, gtk::CheckButton) 
 fn recovery_dialog(win: &Rc<Window>) {
     let Some(cfg) = win.config.borrow().clone() else { return };
     let bases = recovery::linux_entries(&cfg);
-    let boot_root = win.path.as_deref().and_then(recovery::boot_root);
+    let boot_root = win.path.borrow().as_deref().and_then(recovery::boot_root);
 
     let dialog = adw::Dialog::builder()
         .title("Add Recovery Entries")
@@ -678,6 +743,7 @@ fn recovery_dialog(win: &Rc<Window>) {
         c.connect_toggled(move |_| update_add());
     }
 
+    let secure_boot = recovery::secure_boot_enabled();
     // Some kinds depend on the chosen kernel (the fallback image must exist).
     let refresh = {
         let (cfg, bases, kind_rows, kernel_row, update_add) =
@@ -685,13 +751,18 @@ fn recovery_dialog(win: &Rc<Window>) {
         move |initial: bool| {
             let base = &cfg.entries[bases[kernel_row.selected() as usize]];
             for (kind, row, check) in kind_rows.iter() {
-                let reason = recovery::unavailable_reason(base, *kind, boot_root.as_deref());
-                row.set_subtitle(reason.as_deref().unwrap_or(kind.description()));
-                check.set_sensitive(reason.is_none());
-                if reason.is_some() {
+                let availability = recovery::availability(base, *kind, boot_root.as_deref(), secure_boot);
+                let (subtitle, usable) = match &availability {
+                    Availability::Available => (kind.description(), true),
+                    Availability::Unverified(note) => (note.as_str(), true),
+                    Availability::Unavailable(reason) => (reason.as_str(), false),
+                };
+                row.set_subtitle(subtitle);
+                check.set_sensitive(usable);
+                if !usable {
                     check.set_active(false);
                 } else if initial {
-                    check.set_active(kind.default_on());
+                    check.set_active(kind.default_on() && availability == Availability::Available);
                 }
             }
             update_add();

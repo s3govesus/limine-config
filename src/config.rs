@@ -14,6 +14,7 @@
 //! Lines the user does not touch are written back exactly as read, so
 //! comments, spacing and ordering survive a load/save cycle.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 pub const CANDIDATE_PATHS: &[&str] = &[
@@ -30,6 +31,16 @@ pub const CANDIDATE_PATHS: &[&str] = &[
 /// The first limine.conf found in the usual locations.
 pub fn find_config() -> Option<PathBuf> {
     CANDIDATE_PATHS.iter().map(PathBuf::from).find(|p| p.is_file())
+}
+
+/// Usual locations we aren't allowed to look in, e.g. because /boot is
+/// mounted root-only. A config may be there, but only root can tell.
+pub fn hidden_candidates() -> Vec<PathBuf> {
+    CANDIDATE_PATHS
+        .iter()
+        .map(PathBuf::from)
+        .filter(|p| std::fs::metadata(p).is_err_and(|e| e.kind() == ErrorKind::PermissionDenied))
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq)]
